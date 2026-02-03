@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="el">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>BreakFlow Team App</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap" rel="stylesheet">
+    
+    <!-- Firebase Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, doc, deleteDoc, onSnapshot, query, orderBy, serverTimestamp, updateDoc, setDoc, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // ==========================================
+        //  ΠΡΟΣΟΧΗ: ΑΝΤΙΚΑΤΑΣΤΗΣΤΕ ΤΑ ΠΑΡΑΚΑΤΩ ΜΕ ΤΑ ΔΙΚΑ ΣΑΣ
+        // ==========================================
+        
+        const firebaseConfig = {
+  apiKey: "AIzaSyBjDJboDJ2aWh_ppuCQ2LPKq9vYP6XiX30",
+  authDomain: "breakflow-bf900.firebaseapp.com",
+  projectId: "breakflow-bf900",
+  storageBucket: "breakflow-bf900.firebasestorage.app",
+  messagingSenderId: "467729160416",
+  appId: "1:467729160416:web:5944ae774fa2d072c99885"
+};
+        
+        const appId = 'breakflow-production'; 
+
+        // ==========================================
+        //  ΤΕΛΟΣ ΡΥΘΜΙΣΕΩΝ
+        // ==========================================
+
+        let app, auth, db;
+        
+        // Έλεγχος αν έχετε βάλει τους κωδικούς
+        if (firebaseConfig.apiKey.includes("ΒΑΛΤΕ_ΕΔΩ")) {
+            console.error("ΣΦΑΛΜΑ: Δεν έχετε βάλει τα κλειδιά Firebase στον κώδικα!");
+            // Δεν πετάμε alert για να μην ενοχλεί στο edit, αλλά το γράφουμε στο UI
+            setTimeout(() => {
+                document.getElementById('connection-status').innerHTML = '<span class="text-red-600 font-bold bg-red-100 px-2 py-1 rounded">⚠️ Λείπουν τα κλειδιά</span>';
+            }, 1000);
+        } else {
+            try {
+                app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+                console.log("Firebase initialized.");
+            } catch (e) {
+                console.error("Firebase Init Error:", e);
+                document.getElementById('connection-status').innerHTML = '<span class="text-red-600 font-bold">Init Error</span>';
+            }
+        }
+
+        // Global State
+        let currentUser = null;
+        window.localConfig = { maxConcurrent: 2 }; 
+        let activeBreaks = [];
+        let queue = [];
+        
+        // Auth Logic
+        if (auth) {
+            signInAnonymously(auth).catch((error) => {
+                console.error("Auth Error Full:", error);
+                
+                let errorMsg = "Auth Error";
+                if (error.code === 'auth/operation-not-allowed') {
+                    errorMsg = "Enable Anon Auth!";
+                    showToast('Σφάλμα', 'Ενεργοποιήστε το "Anonymous" στο Authentication του Firebase', 'error');
+                } else if (error.code === 'auth/unauthorized-domain') {
+                    errorMsg = "Domain Blocked";
+                    showToast('Domain Error', 'Το Firebase μπλοκάρει αυτό το site. Κατεβάστε το αρχείο.', 'warning');
+                    console.log("ΠΡΕΠΕΙ ΝΑ ΠΡΟΣΘΕΣΕΤΕ ΑΥΤΟ ΤΟ DOMAIN ΣΤΟ FIREBASE CONSOLE -> AUTHENTICATION -> SETTINGS -> AUTHORIZED DOMAINS");
+                } else if (error.code === 'auth/api-key-not-valid') {
+                    errorMsg = "Invalid Key";
+                    showToast('Key Error', 'Λάθος API Key', 'error');
+                }
+
+                document.getElementById('connection-status').innerHTML = `<span class="text-red-600 font-bold text-[10px] bg-red-50 px-2 py-1 border border-red-200 rounded">${errorMsg}</span>`;
+            });
+
+            onAuthStateChanged(auth, (user) => {
+                if (user) {
+                    currentUser = user;
+                    initListeners();
+                    document.getElementById('connection-status').innerHTML = '<span class="text-green-500 font-bold animate-pulse">● Online</span>';
+                }
+            });
+        }
+
+        // Listeners
+        function initListeners() {
+            if (!currentUser || !db) return;
+
+            // Config Listener (Max Breaks)
+            const configRef = doc(db, 'artifacts', appId, 'public', 'data', 'config');
+            onSnapshot(configRef, (snap) => {
+                if (snap.exists()) {
+                    window.localConfig.maxConcurrent = snap.data().maxConcurrent || 2;
+                    document.getElementById('limit-display').innerText = window.localConfig.maxConcurrent;
+                } else {
+                    setDoc(configRef, { maxConcurrent: 2 });
+                }
+                renderUI(); 
+            }, (err) => {
+                console.log("Database Error:", err);
+                if (err.code === 'permission-denied') {
+                     showToast('Database', 'Δεν έχετε δικαιώματα (Firestore Rules)', 'error');
+                }
+            });
+
+            // Active Breaks Listener
+            const activeQuery = query(collection(db, 'artifacts', appId, 'public', 'data', 'active_breaks'));
+            onSnapshot(activeQuery, (snapshot) => {
+                activeBreaks = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                activeBreaks.sort((a, b) => (a.startTime?.seconds || 0) - (b.startTime?.seconds || 0));
+                renderUI();
+                checkQueueAutoPromotion();
+            });
+
+            // Queue Listener
+            const queueQuery = query(collection(db, 'artifacts', appId, 'public', 'data', 'queue'));
+            onSnapshot(queueQuery, (snapshot) => {
+                queue = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                queue.sort((a, b) => (a.requestTime?.seconds || 0) - (b.requestTime?.seconds || 0));
+                renderUI();
+            });
+        }
+
+        // Actions
+        window.requestBreak = async (type) => {
+            if (!db) return showToast('Σφάλμα', 'Δεν υπάρχει σύνδεση βάσης!', 'error');
+            
+            const nameInput = document.getElementById('usernameInput');
+            const name = nameInput.value.trim();
+            if (!name) return showToast('Σφάλμα', 'Δώσε όνομα!', 'error');
+
+            if (activeBreaks.find(u => u.name.toLowerCase() === name.toLowerCase()) || 
+                queue.find(u => u.name.toLowerCase() === name.toLowerCase())) {
+                return showToast('Διπλότυπο', 'Ο χρήστης είναι ήδη μέσα.', 'warning');
+            }
+
+            const limit = type === 'WC' ? 10 : 15;
+            const newRequest = {
+                name: name,
+                type: type,
+                limit: limit,
+                requestTime: serverTimestamp(),
+                startTime: serverTimestamp() 
+            };
+
+            try {
+                if (activeBreaks.length < window.localConfig.maxConcurrent) {
+                    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'active_breaks'), newRequest);
+                    showToast('Επιτυχία', `Καλό διάλειμμα (${type})!`, 'success');
+                } else {
+                    const { startTime, ...queueRequest } = newRequest;
+                    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'queue'), queueRequest);
+                    showToast('Αναμονή', `Μπήκες στην ουρά.`, 'info');
+                }
+                nameInput.value = '';
+            } catch (e) {
+                console.error(e);
+                showToast('Σφάλμα', 'Πρόβλημα σύνδεσης', 'error');
+            }
+        };
+
+        window.endBreak = async (docId) => {
+            if (!db) return;
+            const item = activeBreaks.find(b => b.id === docId);
+            if (!item) return;
+
+            try {
+                const start = item.startTime ? item.startTime.toDate() : new Date();
+                const end = new Date();
+                const durationMs = end - start;
+                
+                const historyEntry = {
+                    name: item.name,
+                    type: item.type,
+                    requestTime: item.requestTime,
+                    startTime: item.startTime,
+                    endTime: serverTimestamp(),
+                    durationMs: durationMs,
+                    durationStr: msToTime(durationMs)
+                };
+
+                await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'history'), historyEntry);
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'active_breaks', docId));
+                
+                showToast('Επιστροφή', `${item.name} επέστρεψε.`, 'success');
+            } catch (e) { console.error(e); }
+        };
+
+        window.removeFromQueue = async (docId) => {
+            if (!db) return;
+            try { await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'queue', docId)); } catch (e) { console.error(e); }
+        };
+
+        window.adjustLimit = async (delta) => {
+            if (!db) return showToast('Σφάλμα', 'Δεν υπάρχει σύνδεση', 'warning');
+            
+            const newLimit = Math.max(1, window.localConfig.maxConcurrent + delta);
+            const configRef = doc(db, 'artifacts', appId, 'public', 'data', 'config');
+            try { 
+                await updateDoc(configRef, { maxConcurrent: newLimit }).catch(() => {
+                     setDoc(configRef, { maxConcurrent: newLimit });
+                });
+            } catch(e) { console.error(e); }
+        };
+
+        window.clearQueue = async () => {
+            if (!db) return;
+            if (!confirm("Διαγραφή όλων από την ουρά;")) return;
+            queue.forEach(async (item) => {
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'queue', item.id));
+            });
+            showToast('Καθαρισμός', 'Η ουρά άδειασε', 'success');
+        };
+
+        window.resetSystem = async () => {
+             if (!db) return;
+             if (!confirm("ΠΡΟΣΟΧΗ: Θα διαγραφούν ΟΛΑ τα τρέχοντα διαλείμματα και η ουρά. Συνέχεια;")) return;
+             activeBreaks.forEach(async (item) => {
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'active_breaks', item.id));
+            });
+             queue.forEach(async (item) => {
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'queue', item.id));
+            });
+            showToast('Reset', 'Η βάρδια μηδενίστηκε', 'success');
+        };
+
+        function checkQueueAutoPromotion() {
+            if (activeBreaks.length < window.localConfig.maxConcurrent && queue.length > 0) {
+                const nextUser = queue[0];
+                if (nextUser) promoteUser(nextUser);
+            }
+        }
+
+        async function promoteUser(queueItem) {
+            try {
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'queue', queueItem.id));
+                const activeEntry = {
+                    name: queueItem.name,
+                    type: queueItem.type,
+                    limit: queueItem.limit,
+                    requestTime: queueItem.requestTime,
+                    startTime: serverTimestamp()
+                };
+                await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'active_breaks'), activeEntry);
+            } catch (e) {}
+        }
+        
+        window.exportToExcel = async () => {
+            if (!db) return showToast('Σφάλμα', 'Δεν υπάρχει σύνδεση', 'warning');
+            const historyRef = collection(db, 'artifacts', appId, 'public', 'data', 'history');
+            const q = query(historyRef, orderBy('startTime', 'desc'));
+            try {
+                const { getDocs } = await import("https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js");
+                const querySnapshot = await getDocs(q);
+                
+                if (querySnapshot.empty) return showToast('Άδειο', 'Δεν υπάρχει ιστορικό.', 'error');
+
+                let csv = "\uFEFFΌνομα,Τύπος,Ώρα Αιτήματος,Ώρα Έναρξης,Ώρα Λήξης,Διάρκεια,Σημειώσεις\n";
+                querySnapshot.forEach(doc => {
+                    const r = doc.data();
+                    const rTime = r.requestTime ? r.requestTime.toDate().toLocaleString('el-GR') : '';
+                    const sTime = r.startTime ? r.startTime.toDate().toLocaleString('el-GR') : '';
+                    const eTime = r.endTime ? r.endTime.toDate().toLocaleString('el-GR') : '';
+                    
+                    const note = r.durationMs > (r.type === 'WC' ? 600000 : 900000) ? "Υπέρβαση" : "";
+                    csv += `${r.name},${r.type},${rTime},${sTime},${eTime},${r.durationStr},${note}\n`;
+                });
+
+                const link = document.createElement("a");
+                link.href = encodeURI("data:text/csv;charset=utf-8," + csv);
+                link.download = `BreakReport_${new Date().toISOString().slice(0,10)}.csv`;
+                link.click();
+            } catch(e) {
+                console.error(e);
+                showToast('Σφάλμα', 'Αποτυχία εξαγωγής', 'error');
+            }
+        };
+
+        window.msToTime = (duration) => {
+            let m = Math.floor((duration / (1000 * 60)) % 60);
+            let s = Math.floor((duration / 1000) % 60);
+            return (m < 10 ? "0" + m : m) + ":" + (s < 10 ? "0" + s : s);
+        };
+        
+        window.formatTime = (timestamp) => {
+            if(!timestamp) return '--:--';
+            const d = timestamp.toDate ? timestamp.toDate() : new Date(timestamp);
+            return d.toLocaleTimeString('el-GR', { hour: '2-digit', minute: '2-digit' });
+        };
+        
+        // Rendering
+        window.renderUI = () => {
+            const activeList = document.getElementById('active-list');
+            const emptyActive = document.getElementById('empty-active');
+            
+            document.getElementById('stat-active').innerText = activeBreaks.length;
+            document.getElementById('stat-waiting').innerText = queue.length;
+
+            if (activeBreaks.length === 0) {
+                activeList.innerHTML = '';
+                emptyActive.classList.remove('hidden');
+            } else {
+                emptyActive.classList.add('hidden');
+                activeList.innerHTML = activeBreaks.map(item => `
+                    <tr class="hover:bg-white/40 transition-colors border-b border-gray-100/50 group">
+                        <td class="py-4 pl-4 font-semibold text-gray-700 flex items-center gap-3">
+                            <div class="w-9 h-9 rounded-full bg-white shadow-sm border border-gray-100 flex items-center justify-center text-sm font-bold text-gray-500">
+                                ${item.name.charAt(0).toUpperCase()}
+                            </div>
+                            ${item.name}
+                        </td>
+                        <td class="py-4 text-center">
+                            <span class="px-2.5 py-1 rounded-md text-[10px] font-bold uppercase tracking-wide ${item.type === 'WC' ? 'bg-cyan-50 text-cyan-600 border border-cyan-100' : 'bg-orange-50 text-orange-600 border border-orange-100'}">
+                                ${item.type}
+                            </span>
+                        </td>
+                        <td class="py-4 text-center text-gray-500 text-xs font-mono bg-white/20 rounded-lg mx-2">${formatTime(item.startTime)}</td>
+                        <td class="py-4 text-center font-mono font-bold text-gray-700 timer-ref" data-start="${item.startTime ? item.startTime.toDate().getTime() : Date.now()}" data-limit="${item.limit}">--:--</td>
+                        <td class="py-4 pr-4 text-right">
+                            <button onclick="endBreak('${item.id}')" class="text-xs bg-white border border-gray-200 text-gray-500 hover:text-red-500 hover:border-red-200 hover:shadow-md px-4 py-2 rounded-lg transition-all opacity-80 group-hover:opacity-100">
+                                Τέλος
+                            </button>
+                        </td>
+                    </tr>
+                `).join('');
+            }
+
+            const waitingList = document.getElementById('waiting-list');
+            const emptyQueue = document.getElementById('empty-queue');
+
+            if (queue.length === 0) {
+                waitingList.innerHTML = '';
+                emptyQueue.classList.remove('hidden');
+            } else {
+                emptyQueue.classList.add('hidden');
+                waitingList.innerHTML = queue.map((item, idx) => `
+                    <div class="bg-white/40 border border-white/60 p-3 rounded-xl shadow-sm flex items-center gap-3 animate-fade-up hover:bg-white/60 transition-colors">
+                        <span class="bg-orange-500 text-white font-bold w-6 h-6 rounded-full flex items-center justify-center text-[10px] shadow-sm shadow-orange-200">
+                            ${idx + 1}
+                        </span>
+                        <div class="flex-1 min-w-0">
+                            <div class="text-sm font-bold text-gray-800 truncate">${item.name}</div>
+                            <div class="text-[10px] text-gray-500 uppercase tracking-wide font-medium flex items-center gap-1">
+                                ${item.type} <span class="text-gray-300">|</span> ${formatTime(item.requestTime)}
+                            </div>
+                        </div>
+                        ${window.currentRole === 'SSL' ? `
+                            <button onclick="removeFromQueue('${item.id}')" class="w-8 h-8 rounded-lg flex items-center justify-center text-gray-400 hover:text-red-500 hover:bg-red-50 transition-colors">
+                                <i class="fa-solid fa-xmark"></i>
+                            </button>
+                        ` : ''}
+                    </div>
+                `).join('');
+            }
+        };
+        
+        setInterval(() => {
+            const now = Date.now();
+            document.getElementById('clock-display').innerText = new Date().toLocaleTimeString('el-GR', { hour12: false });
+            
+            document.querySelectorAll('.timer-ref').forEach(el => {
+                const start = parseInt(el.getAttribute('data-start'));
+                const limit = parseInt(el.getAttribute('data-limit'));
+                const diffMs = now - start;
+                el.innerText = msToTime(diffMs);
+                if (Math.floor(diffMs / 60000) >= limit) {
+                    el.classList.add('overtime-glow');
+                     if (!el.innerHTML.includes('!')) el.innerHTML += ' <i class="fa-solid fa-triangle-exclamation text-[10px]"></i>';
+                } else {
+                    el.classList.remove('overtime-glow');
+                }
+            });
+        }, 1000);
+
+        // Local Auth Logic
+        window.currentRole = 'SA';
+        window.requestSSLAccess = () => {
+            if (window.currentRole === 'SSL') return;
+            const modal = document.getElementById('login-modal');
+            const content = document.getElementById('login-content');
+            modal.classList.remove('hidden');
+            setTimeout(() => { content.classList.remove('scale-95'); content.classList.add('scale-100'); }, 10);
+            document.getElementById('login-user').focus();
+        };
+
+        window.closeLoginModal = () => {
+            const modal = document.getElementById('login-modal');
+            const content = document.getElementById('login-content');
+            content.classList.remove('scale-100');
+            content.classList.add('scale-95');
+            setTimeout(() => {
+                modal.classList.add('hidden');
+                document.getElementById('login-user').value = '';
+                document.getElementById('login-pass').value = '';
+            }, 200);
+        };
+
+        window.verifyLogin = (e) => {
+            e.preventDefault();
+            const u = document.getElementById('login-user').value;
+            const p = document.getElementById('login-pass').value;
+            if (u === 'admin' && p === 'admin') {
+                window.setRole('SSL');
+                window.closeLoginModal();
+                showToast('Πρόσβαση', 'Είσαστε συνδεδεμένος ως SSL', 'success');
+            } else {
+                showToast('Σφάλμα', 'Λάθος κωδικός', 'error');
+            }
+        };
+
+        window.logoutSSL = () => {
+            window.setRole('SA');
+            showToast('Αποσύνδεση', 'Επιστροφή σε SA', 'info');
+        };
+
+        window.setRole = (role) => {
+            window.currentRole = role;
+            const saBtn = document.getElementById('btn-sa');
+            const sslBtn = document.getElementById('btn-ssl');
+            const saPanel = document.getElementById('sa-panel');
+            const sslPanel = document.getElementById('ssl-panel');
+
+            if (role === 'SA') {
+                saBtn.className = "px-5 py-2.5 rounded-lg text-sm font-semibold transition-all shadow-sm bg-white text-wolt";
+                sslBtn.className = "px-5 py-2.5 rounded-lg text-sm font-semibold text-gray-500 hover:text-gray-700 hover:bg-white/50 transition-all flex items-center gap-2";
+                sslBtn.innerHTML = '<i class="fa-solid fa-lock text-xs opacity-60"></i> SSL';
+                saPanel.classList.remove('hidden');
+                sslPanel.classList.add('hidden');
+            } else {
+                sslBtn.className = "px-5 py-2.5 rounded-lg text-sm font-semibold transition-all shadow-sm bg-gray-800 text-white flex items-center gap-2";
+                sslBtn.innerHTML = '<i class="fa-solid fa-unlock text-xs text-green-400"></i> SSL';
+                saBtn.className = "px-5 py-2.5 rounded-lg text-sm font-semibold text-gray-500 hover:text-gray-700 hover:bg-white/50 transition-all";
+                saPanel.classList.add('hidden');
+                sslPanel.classList.remove('hidden');
+            }
+            window.renderUI();
+        };
+
+        window.showToast = (title, message, type) => {
+            const toast = document.getElementById('toast');
+            const iconEl = document.getElementById('toast-icon');
+            document.getElementById('toast-title').innerText = title;
+            document.getElementById('toast-message').innerText = message;
+            const config = {
+                success: { color: 'bg-green-500', icon: '<i class="fa-solid fa-check"></i>' },
+                error: { color: 'bg-red-500', icon: '<i class="fa-solid fa-circle-exclamation"></i>' },
+                warning: { color: 'bg-orange-400', icon: '<i class="fa-solid fa-triangle-exclamation"></i>' },
+                info: { color: 'bg-gray-700', icon: '<i class="fa-solid fa-info"></i>' }
+            }[type] || { color: 'bg-blue-500', icon: 'i' };
+            iconEl.className = `w-10 h-10 rounded-full flex items-center justify-center text-white shrink-0 shadow-md ${config.color}`;
+            iconEl.innerHTML = config.icon;
+            toast.classList.remove('translate-y-24', 'opacity-0');
+            setTimeout(() => toast.classList.add('translate-y-24', 'opacity-0'), 3500);
+        }
+    </script>
+    <style>
+        :root {
+            --wolt-blue: #00c2e0;
+            --wolt-blue-hover: #00aebd;
+            --text-main: #1f2937;
+            --glass-surface: rgba(255, 255, 255, 0.75);
+            --glass-border: rgba(255, 255, 255, 0.6);
+            --glass-shadow: 0 10px 40px -10px rgba(0, 194, 224, 0.15);
+        }
+        body {
+            font-family: 'Inter', sans-serif;
+            background: radial-gradient(circle at 10% 20%, rgb(235, 248, 250) 0%, rgb(220, 240, 245) 90%);
+            color: var(--text-main);
+            min-height: 100vh;
+            overflow-x: hidden;
+        }
+        .glass-panel {
+            background: var(--glass-surface);
+            backdrop-filter: blur(20px);
+            -webkit-backdrop-filter: blur(20px);
+            border: 1px solid var(--glass-border);
+            box-shadow: var(--glass-shadow);
+            border-radius: 1.5rem;
+            transition: transform 0.2s ease, box-shadow 0.2s ease;
+        }
+        .glass-panel:hover { box-shadow: 0 15px 50px -10px rgba(0, 194, 224, 0.25); }
+        .modern-input {
+            background: rgba(255, 255, 255, 0.6);
+            border: 1px solid rgba(0, 0, 0, 0.05);
+            backdrop-filter: blur(10px);
+            transition: all 0.3s ease;
+            font-weight: 500;
+        }
+        .modern-input:focus {
+            background: #fff;
+            border-color: var(--wolt-blue);
+            box-shadow: 0 0 0 4px rgba(0, 194, 224, 0.15);
+            outline: none;
+            transform: translateY(-1px);
+        }
+        .action-card {
+            background: rgba(255, 255, 255, 0.5);
+            border: 1px solid rgba(255, 255, 255, 0.8);
+            transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        .action-card:hover {
+            transform: translateY(-3px);
+            background: #fff;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.05);
+            border-color: var(--wolt-blue);
+        }
+        .action-card:active { transform: scale(0.98); }
+        .text-wolt { color: var(--wolt-blue); }
+        .bg-wolt { background-color: var(--wolt-blue); }
+        .animate-fade-up {
+            animation: fadeUp 0.5s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+            opacity: 0;
+            transform: translateY(20px);
+        }
+        @keyframes fadeUp { to { opacity: 1; transform: translateY(0); } }
+        .overtime-glow {
+            text-shadow: 0 0 10px rgba(220, 38, 38, 0.5);
+            color: #ef4444;
+        }
+        .modal-backdrop {
+            background: rgba(30, 41, 59, 0.4);
+            backdrop-filter: blur(8px);
+        }
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+        ::-webkit-scrollbar-thumb:hover { background: var(--wolt-blue); }
+    </style>
+</head>
+<body class="p-4 md:p-8 flex flex-col items-center">
+
+    <!-- Header -->
+    <div class="w-full max-w-6xl flex justify-between items-center mb-8 glass-panel p-5 animate-fade-up z-10 sticky top-4">
+        <div class="flex items-center gap-4">
+            <div class="w-12 h-12 rounded-2xl bg-gradient-to-tr from-[#00c2e0] to-[#6ae2f5] flex items-center justify-center text-white text-xl shadow-lg shadow-cyan-200/50">
+                <i class="fa-solid fa-cloud"></i>
+            </div>
+            <div>
+                <h1 class="text-2xl font-bold tracking-tight text-gray-800 leading-none">Break<span class="text-wolt">Flow</span> <span class="text-xs text-wolt border border-cyan-200 px-1 rounded">PRO</span></h1>
+                <p id="connection-status" class="text-xs text-gray-500 font-medium mt-1 uppercase tracking-wider">Connecting...</p>
+            </div>
+        </div>
+        
+        <div class="bg-gray-100/50 p-1.5 rounded-xl border border-white/50 flex gap-1">
+            <button onclick="setRole('SA')" id="btn-sa" class="px-5 py-2.5 rounded-lg text-sm font-semibold transition-all shadow-sm bg-white text-wolt">SA View</button>
+            <button onclick="requestSSLAccess()" id="btn-ssl" class="px-5 py-2.5 rounded-lg text-sm font-semibold text-gray-500 hover:text-gray-700 hover:bg-white/50 transition-all flex items-center gap-2"><i class="fa-solid fa-lock text-xs opacity-60"></i> SSL</button>
+        </div>
+    </div>
+
+    <!-- Main Grid -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 w-full max-w-6xl">
+        
+        <!-- Controls -->
+        <div class="col-span-1 lg:col-span-4 flex flex-col gap-6">
+            
+            <!-- SA PANEL -->
+            <div id="sa-panel" class="glass-panel p-8 animate-fade-up" style="animation-delay: 0.1s;">
+                <h2 class="text-lg font-bold mb-6 text-gray-800 flex items-center gap-2"><span class="w-1.5 h-6 bg-wolt rounded-full"></span> Νέο Αίτημα</h2>
+                <div class="space-y-5">
+                    <div class="relative">
+                        <label class="block text-xs font-bold text-gray-400 uppercase tracking-wide mb-2">Όνομα</label>
+                        <div class="relative">
+                            <i class="fa-regular fa-user absolute left-4 top-3.5 text-gray-400"></i>
+                            <input type="text" id="usernameInput" placeholder="Εισάγετε όνομα..." class="modern-input w-full pl-10 pr-4 py-3 rounded-xl text-gray-700">
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-2 gap-4">
+                        <button onclick="requestBreak('WC')" class="action-card p-4 rounded-2xl flex flex-col items-center justify-center gap-2 group">
+                            <div class="w-10 h-10 rounded-full bg-cyan-50 text-wolt flex items-center justify-center text-lg group-hover:scale-110 transition-transform"><i class="fa-solid fa-restroom"></i></div>
+                            <div class="text-center"><span class="block font-bold text-gray-700">WC</span><span class="text-[10px] text-gray-400 font-semibold bg-gray-100 px-2 py-0.5 rounded-full mt-1">10 min</span></div>
+                        </button>
+                        <button onclick="requestBreak('BRB')" class="action-card p-4 rounded-2xl flex flex-col items-center justify-center gap-2 group">
+                            <div class="w-10 h-10 rounded-full bg-orange-50 text-orange-500 flex items-center justify-center text-lg group-hover:scale-110 transition-transform"><i class="fa-solid fa-mug-hot"></i></div>
+                            <div class="text-center"><span class="block font-bold text-gray-700">BRB</span><span class="text-[10px] text-gray-400 font-semibold bg-gray-100 px-2 py-0.5 rounded-full mt-1">15 min</span></div>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- SSL PANEL -->
+            <div id="ssl-panel" class="glass-panel p-8 animate-fade-up hidden border-t-4 border-t-gray-800" style="animation-delay: 0.1s;">
+                <div class="flex justify-between items-center mb-6">
+                    <h2 class="text-lg font-bold text-gray-800 flex items-center gap-2"><i class="fa-solid fa-shield-halved text-gray-800"></i> Admin Panel</h2>
+                    <button onclick="logoutSSL()" class="text-xs font-semibold text-red-500 hover:bg-red-50 px-3 py-1.5 rounded-lg transition-colors">Logout</button>
+                </div>
+                <div class="bg-white/40 rounded-2xl p-5 border border-white/60 mb-5 shadow-inner">
+                    <label class="block text-xs font-bold text-gray-500 mb-3 uppercase">Όριο Ατόμων (Limit)</label>
+                    <div class="flex items-center justify-between bg-white rounded-xl p-1 shadow-sm">
+                        <button onclick="adjustLimit(-1)" class="w-10 h-10 rounded-lg hover:bg-gray-100 text-gray-500 transition-colors"><i class="fa-solid fa-minus"></i></button>
+                        <span id="limit-display" class="text-xl font-bold text-wolt">2</span>
+                        <button onclick="adjustLimit(1)" class="w-10 h-10 rounded-lg hover:bg-gray-100 text-gray-500 transition-colors"><i class="fa-solid fa-plus"></i></button>
+                    </div>
+                </div>
+                <div class="grid grid-cols-2 gap-3 mb-5">
+                    <button onclick="clearQueue()" class="py-3 px-2 bg-orange-100 hover:bg-orange-200 text-orange-700 rounded-xl text-xs font-bold transition-all flex flex-col items-center gap-1"><i class="fa-solid fa-broom"></i> Clear Queue</button>
+                    <button onclick="resetSystem()" class="py-3 px-2 bg-gray-800 hover:bg-black text-white rounded-xl text-xs font-bold transition-all flex flex-col items-center gap-1 shadow-lg shadow-gray-400/50"><i class="fa-solid fa-power-off"></i> New Shift</button>
+                </div>
+                <button onclick="exportToExcel()" class="w-full py-3.5 px-4 bg-green-600 hover:bg-green-700 text-white rounded-xl shadow-lg shadow-green-200 flex items-center justify-center gap-2 transition-all font-semibold text-sm"><i class="fa-solid fa-file-csv"></i> Εξαγωγή Report</button>
+            </div>
+
+            <!-- Stats -->
+            <div class="glass-panel p-6 animate-fade-up" style="animation-delay: 0.2s;">
+                <div class="flex items-center justify-between mb-2"><span class="text-xs font-bold text-gray-400 uppercase">Live Status</span><span id="clock-display" class="font-mono text-xs text-gray-500 bg-white/50 px-2 py-1 rounded-md">--:--:--</span></div>
+                <div class="flex justify-between items-end mt-2">
+                    <div><div class="text-3xl font-bold text-gray-800" id="stat-active">0</div><div class="text-xs text-gray-500 font-medium">Εντός</div></div>
+                    <div class="h-8 w-px bg-gray-300 mx-2"></div>
+                    <div><div class="text-3xl font-bold text-orange-500" id="stat-waiting">0</div><div class="text-xs text-gray-500 font-medium">Ουρά</div></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Lists -->
+        <div class="col-span-1 lg:col-span-8 flex flex-col gap-6">
+            <div class="glass-panel p-0 animate-fade-up overflow-hidden flex flex-col min-h-[350px]" style="animation-delay: 0.3s;">
+                <div class="p-6 border-b border-gray-100 flex justify-between items-center bg-white/30">
+                    <h3 class="font-bold text-gray-800 flex items-center gap-2"><span class="flex h-3 w-3 relative"><span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span><span class="relative inline-flex rounded-full h-3 w-3 bg-green-500"></span></span> Active Floor</h3>
+                </div>
+                <div class="flex-1 overflow-x-auto p-2">
+                    <table class="w-full text-left border-collapse">
+                        <thead><tr class="text-xs font-bold text-gray-400 border-b border-gray-100"><th class="pb-3 pl-4 uppercase tracking-wider">User</th><th class="pb-3 text-center uppercase tracking-wider">Type</th><th class="pb-3 text-center uppercase tracking-wider">Start</th><th class="pb-3 text-center uppercase tracking-wider">Timer</th><th class="pb-3 pr-4 text-right uppercase tracking-wider">Action</th></tr></thead>
+                        <tbody id="active-list" class="text-sm"></tbody>
+                    </table>
+                    <div id="empty-active" class="flex flex-col items-center justify-center h-48 text-gray-400 gap-3"><div class="w-16 h-16 rounded-full bg-gray-100 flex items-center justify-center text-2xl"><i class="fa-solid fa-check"></i></div><p class="font-medium">Όλοι στη θέση τους</p></div>
+                </div>
+            </div>
+
+            <div class="glass-panel p-6 animate-fade-up relative overflow-hidden" style="animation-delay: 0.4s;">
+                <div class="absolute left-0 top-0 bottom-0 w-1.5 bg-orange-400"></div>
+                <h3 class="font-bold text-gray-800 mb-4 ml-2 flex items-center gap-2"><i class="fa-solid fa-pause text-orange-400"></i> Waiting Room</h3>
+                <div id="waiting-list" class="grid grid-cols-1 md:grid-cols-2 gap-3 ml-2"></div>
+                <div id="empty-queue" class="ml-2 text-sm text-gray-400 italic py-4">Η λίστα αναμονής είναι άδεια.</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Login Modal -->
+    <div id="login-modal" class="fixed inset-0 z-50 hidden flex items-center justify-center modal-backdrop p-4 transition-opacity duration-300">
+        <div class="glass-panel w-full max-w-sm p-8 bg-white shadow-2xl scale-95 transform transition-transform duration-200" id="login-content">
+            <div class="text-center mb-8"><div class="w-14 h-14 bg-gray-900 text-white rounded-2xl flex items-center justify-center mx-auto mb-4 text-xl shadow-lg shadow-gray-500/30"><i class="fa-solid fa-fingerprint"></i></div><h3 class="text-xl font-bold text-gray-800">SSL Verification</h3></div>
+            <form onsubmit="verifyLogin(event)" class="space-y-4">
+                <div class="space-y-1"><input type="text" id="login-user" placeholder="Username" class="modern-input w-full px-4 py-3 rounded-xl border-gray-200 bg-gray-50" required></div>
+                <div class="space-y-1"><input type="password" id="login-pass" placeholder="Password" class="modern-input w-full px-4 py-3 rounded-xl border-gray-200 bg-gray-50" required></div>
+                <div class="pt-4 flex gap-3"><button type="button" onclick="closeLoginModal()" class="flex-1 py-3 rounded-xl text-gray-600 hover:bg-gray-100 transition-colors text-sm font-semibold">Cancel</button><button type="submit" class="flex-1 py-3 rounded-xl bg-gray-900 text-white hover:bg-black transition-all text-sm font-bold shadow-lg">Unlock</button></div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Toast -->
+    <div id="toast" class="fixed bottom-6 right-6 bg-white/90 backdrop-blur-md border border-white/50 px-6 py-4 rounded-2xl shadow-2xl transform translate-y-24 opacity-0 transition-all duration-500 z-50 flex items-center gap-4 max-w-sm">
+        <div id="toast-icon" class="w-10 h-10 rounded-full flex items-center justify-center text-white shrink-0 shadow-md"></div>
+        <div><div class="font-bold text-gray-800 text-sm" id="toast-title"></div><div class="text-xs text-gray-500 mt-0.5" id="toast-message"></div></div>
+    </div>
+
+</body>
+</html>
