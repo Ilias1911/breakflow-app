@@ -8,14 +8,13 @@
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap" rel="stylesheet">
     
-    <!-- Firebase Imports -->
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
         import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
         import { getFirestore, collection, addDoc, doc, deleteDoc, onSnapshot, query, orderBy, serverTimestamp, updateDoc, setDoc, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
         // ==========================================
-        //  ΠΡΟΣΟΧΗ: ΑΝΤΙΚΑΤΑΣΤΗΣΤΕ ΤΑ ΠΑΡΑΚΑΤΩ ΜΕ ΤΑ ΔΙΚΑ ΣΑΣ
+        //  ΒΗΜΑ 1: ΒΑΛΤΕ ΤΑ ΚΛΕΙΔΙΑ ΣΑΣ ΕΔΩ
         // ==========================================
         
         const firebaseConfig = {
@@ -30,28 +29,17 @@
         const appId = 'breakflow-production'; 
 
         // ==========================================
-        //  ΤΕΛΟΣ ΡΥΘΜΙΣΕΩΝ
-        // ==========================================
 
         let app, auth, db;
         
-        // Έλεγχος αν έχετε βάλει τους κωδικούς
-        if (firebaseConfig.apiKey.includes("ΒΑΛΤΕ_ΕΔΩ")) {
-            console.error("ΣΦΑΛΜΑ: Δεν έχετε βάλει τα κλειδιά Firebase στον κώδικα!");
-            // Δεν πετάμε alert για να μην ενοχλεί στο edit, αλλά το γράφουμε στο UI
-            setTimeout(() => {
-                document.getElementById('connection-status').innerHTML = '<span class="text-red-600 font-bold bg-red-100 px-2 py-1 rounded">⚠️ Λείπουν τα κλειδιά</span>';
-            }, 1000);
-        } else {
-            try {
-                app = initializeApp(firebaseConfig);
-                auth = getAuth(app);
-                db = getFirestore(app);
-                console.log("Firebase initialized.");
-            } catch (e) {
-                console.error("Firebase Init Error:", e);
-                document.getElementById('connection-status').innerHTML = '<span class="text-red-600 font-bold">Init Error</span>';
-            }
+        try {
+            app = initializeApp(firebaseConfig);
+            auth = getAuth(app);
+            db = getFirestore(app);
+            console.log("Firebase initialized.");
+        } catch (e) {
+            console.error("Firebase Init Error:", e);
+            alert("Σφάλμα: Ελέγξτε αν βάλατε τα κλειδιά στον κώδικα.");
         }
 
         // Global State
@@ -63,22 +51,8 @@
         // Auth Logic
         if (auth) {
             signInAnonymously(auth).catch((error) => {
-                console.error("Auth Error Full:", error);
-                
-                let errorMsg = "Auth Error";
-                if (error.code === 'auth/operation-not-allowed') {
-                    errorMsg = "Enable Anon Auth!";
-                    showToast('Σφάλμα', 'Ενεργοποιήστε το "Anonymous" στο Authentication του Firebase', 'error');
-                } else if (error.code === 'auth/unauthorized-domain') {
-                    errorMsg = "Domain Blocked";
-                    showToast('Domain Error', 'Το Firebase μπλοκάρει αυτό το site. Κατεβάστε το αρχείο.', 'warning');
-                    console.log("ΠΡΕΠΕΙ ΝΑ ΠΡΟΣΘΕΣΕΤΕ ΑΥΤΟ ΤΟ DOMAIN ΣΤΟ FIREBASE CONSOLE -> AUTHENTICATION -> SETTINGS -> AUTHORIZED DOMAINS");
-                } else if (error.code === 'auth/api-key-not-valid') {
-                    errorMsg = "Invalid Key";
-                    showToast('Key Error', 'Λάθος API Key', 'error');
-                }
-
-                document.getElementById('connection-status').innerHTML = `<span class="text-red-600 font-bold text-[10px] bg-red-50 px-2 py-1 border border-red-200 rounded">${errorMsg}</span>`;
+                console.error("Auth Error:", error);
+                showToast('Σφάλμα Σύνδεσης', 'Δεν ήταν δυνατή η σύνδεση στο Server', 'error');
             });
 
             onAuthStateChanged(auth, (user) => {
@@ -86,6 +60,8 @@
                     currentUser = user;
                     initListeners();
                     document.getElementById('connection-status').innerHTML = '<span class="text-green-500 font-bold animate-pulse">● Online</span>';
+                } else {
+                    document.getElementById('connection-status').innerHTML = '<span class="text-red-500 font-bold">● Offline</span>';
                 }
             });
         }
@@ -94,8 +70,9 @@
         function initListeners() {
             if (!currentUser || !db) return;
 
-            // Config Listener (Max Breaks)
-            const configRef = doc(db, 'artifacts', appId, 'public', 'data', 'config');
+            // Config Listener
+            const configRef = doc(db, 'artifacts', appId, 'public', 'data', 'config', 'main');
+            
             onSnapshot(configRef, (snap) => {
                 if (snap.exists()) {
                     window.localConfig.maxConcurrent = snap.data().maxConcurrent || 2;
@@ -104,11 +81,6 @@
                     setDoc(configRef, { maxConcurrent: 2 });
                 }
                 renderUI(); 
-            }, (err) => {
-                console.log("Database Error:", err);
-                if (err.code === 'permission-denied') {
-                     showToast('Database', 'Δεν έχετε δικαιώματα (Firestore Rules)', 'error');
-                }
             });
 
             // Active Breaks Listener
@@ -131,11 +103,9 @@
 
         // Actions
         window.requestBreak = async (type) => {
-            if (!db) return showToast('Σφάλμα', 'Δεν υπάρχει σύνδεση βάσης!', 'error');
-            
             const nameInput = document.getElementById('usernameInput');
             const name = nameInput.value.trim();
-            if (!name) return showToast('Σφάλμα', 'Δώσε όνομα!', 'error');
+            if (!name) return showToast('Προσοχή', 'Δώσε όνομα!', 'warning');
 
             if (activeBreaks.find(u => u.name.toLowerCase() === name.toLowerCase()) || 
                 queue.find(u => u.name.toLowerCase() === name.toLowerCase())) {
@@ -200,10 +170,9 @@
         };
 
         window.adjustLimit = async (delta) => {
-            if (!db) return showToast('Σφάλμα', 'Δεν υπάρχει σύνδεση', 'warning');
-            
+            if (!db) return;
             const newLimit = Math.max(1, window.localConfig.maxConcurrent + delta);
-            const configRef = doc(db, 'artifacts', appId, 'public', 'data', 'config');
+            const configRef = doc(db, 'artifacts', appId, 'public', 'data', 'config', 'main');
             try { 
                 await updateDoc(configRef, { maxConcurrent: newLimit }).catch(() => {
                      setDoc(configRef, { maxConcurrent: newLimit });
